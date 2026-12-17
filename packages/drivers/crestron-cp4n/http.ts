@@ -242,7 +242,9 @@ export abstract class CrestronHttpDriver<
         if (this.authenticated) {
           const response = await this.request("/logout");
           await response.body?.cancel();
-          if (![200, 302, 303].includes(response.status))
+          const redirectedHome =
+            response.status === 301 && response.headers.get("location") === "/";
+          if (!redirectedHome && ![200, 302, 303].includes(response.status))
             throw new Error(
               `Logout returned HTTP ${response.status}. Local cookies have still been cleared.`,
             );

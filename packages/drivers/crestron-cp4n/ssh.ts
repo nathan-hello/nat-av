@@ -4,12 +4,18 @@ import ssh2, { type Client as SshClient, type SFTPWrapper } from "ssh2";
 import {
   firmwareCommand,
   firmwareFileName,
+  parseDhcpLeases,
   parseFirmwareIdentity,
   parseLogicConnections,
+  parseReservedLeases,
+  reservationCommand,
   validateFingerprint,
+  type DhcpLease,
   type FirmwareFormat,
   type FirmwareIdentity,
   type LogicConnection,
+  type ReservedLease,
+  type ReservationWrite,
 } from "./client/console.js";
 import { readFile, type RemoteFile, type SftpProgress } from "./sftp.js";
 
@@ -66,6 +72,9 @@ export interface RouterSshOperations {
 export interface SshOperations {
   fingerprint(processor: SshEndpoint): Promise<string>;
   connections(processor: SshEndpoint): Promise<LogicConnection[]>;
+  dhcpLeases?(processor: SshEndpoint): Promise<DhcpLease[]>;
+  reservedLeases?(processor: SshEndpoint): Promise<ReservedLease[]>;
+  writeReservation?(processor: SshEndpoint, write: ReservationWrite): Promise<void>;
   readFile(
     processor: SshEndpoint,
     path: string,
@@ -131,15 +140,15 @@ export class CrestronSsh
         : finish(new Error(`${phase} timed out. No retry was attempted.`));
       let timer = setTimeout(timedOut, timeoutMs);
       this.pending.add(cancel);
-      client.on("error", (error) =>
-        finish(
-          new Error(
-            error.level === "client-authentication" ?
-              "SSH authentication failed. Check credentials and account permissions. No retry was attempted."
-            : `${phase} failed: ${error.message}`,
-          ),
-        ),
-      );
+      client.on("error", (error) => {
+        if (error.level === "client-authentication") {
+          const failure = new Error(
+            "SSH authentication failed. Check credentials and account permissions. No retry was attempted.",
+          );
+          failure.name = "SshAuthenticationError";
+          finish(failure);
+        } else finish(new Error(`${phase} failed: ${error.message}`));
+      });
       client.on("close", () =>
         disconnect ?
           finish(undefined, disconnect.value)
@@ -670,14 +679,36 @@ export class CrestronSsh
   }
 
   connections(processor: SshEndpoint): Promise<LogicConnection[]> {
+    return this.consoleRequest(processor, "who", parseLogicConnections);
+  }
+
+  dhcpLeases(processor: SshEndpoint): Promise<DhcpLease[]> {
+    return this.consoleRequest(processor, "DHCPLeases", parseDhcpLeases);
+  }
+
+  reservedLeases(processor: SshEndpoint): Promise<ReservedLease[]> {
+    return this.consoleRequest(processor, "ReservedLeases", parseReservedLeases);
+  }
+
+  writeReservation(processor: SshEndpoint, write: ReservationWrite): Promise<void> {
+    return this.consoleRequest(processor, reservationCommand(write), (output) => {
+      if (!/\nCP4N>\s*$/.test(output) || /\b(error|failed|invalid|denied|unable)\b/i.test(output))
+        throw new Error("Reservation command failed or returned an incomplete response.");
+    });
+  }
+
+  private consoleRequest<T>(
+    processor: SshEndpoint,
+    command: string,
+    parse: (output: string) => T,
+  ): Promise<T> {
+    const label = command === "who" ? "WHO" : command;
     return this.connect(
       processor,
       (client, operation) =>
         new Promise((resolve, reject) => {
-          operation.phase("SSH WHO live connections");
-          // Fixed read-only command, no caller-supplied arguments, PTY, shell,
-          // discovery, DHCP enumeration, or processor configuration changes.
-          client.exec("who", (error, stream) => {
+          operation.phase(`SSH ${label}`);
+          client.exec(command, (error, stream) => {
             if (error) {
               reject(error);
               return;
@@ -688,9 +719,9 @@ export class CrestronSsh
               ended = false;
             stream.on("data", (chunk: Buffer) => {
               bytes += chunk.length;
-              if (bytes > 256 * 1024) {
+              if (bytes > (command === "who" ? 256 * 1024 : 8 * 1024 * 1024)) {
                 operation.fail(
-                  new Error("WHO response exceeded the size limit."),
+                  new Error(`${label} response exceeded the size limit.`),
                 );
                 return;
               }
@@ -715,16 +746,14 @@ export class CrestronSsh
                   signal
                 ) {
                   reject(
-                    new Error("WHO command did not complete successfully."),
+                    new Error(
+                      `${label} command did not complete successfully.`,
+                    ),
                   );
                   return;
                 }
                 try {
-                  resolve(
-                    parseLogicConnections(
-                      Buffer.concat(chunks).toString("utf8"),
-                    ),
-                  );
+                  resolve(parse(Buffer.concat(chunks).toString("utf8")));
                 } catch (error) {
                   reject(error);
                 }

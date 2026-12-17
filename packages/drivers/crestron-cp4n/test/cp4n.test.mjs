@@ -1,6 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import Cp4nDriver from "../.dist/index.js";
+import Cp4nDriver, {
+  parseDhcpLeases,
+  parseReservedLeases,
+} from "../.dist/index.js";
+
+test("DHCP tables preserve blank names, reserved MACs and reject incomplete reads", () => {
+  const leases =
+    "\r\nTableStart: [Control Subnet DHCP Leases]\r\nMAC | IP | Hostname |\r\n---+---+---+\r\nff:ff:ff:ff:ff:f0 | 172.22.145.155 |   |\r\n\r\nCP4N>";
+  const reserved = leases
+    .replace("DHCP", "Reserved DHCP")
+    .replace("Hostname", "Description")
+    .replace("|   |", "| mic1 |");
+  const entry = { mac: "FF:FF:FF:FF:FF:F0", ip: "172.22.145.155" };
+  assert.deepEqual(parseDhcpLeases(leases), [{ ...entry, hostname: "" }]);
+  assert.deepEqual(parseReservedLeases(reserved), [
+    { ...entry, description: "mic1" },
+  ]);
+  assert.throws(() => parseDhcpLeases(reserved));
+  assert.throws(() => parseReservedLeases(reserved.slice(0, -2)));
+  assert.throws(() => parseDhcpLeases(leases.replace("172.", "999.")));
+  assert.deepEqual(parseDhcpLeases(leases.replace(/ff:.*\|/, "")), []);
+});
 
 function processor({ xsrf = true, status = 0 } = {}) {
   const requests = [];
@@ -32,7 +53,11 @@ function processor({ xsrf = true, status = 0 } = {}) {
           }
           return new Response(null, { headers });
         }
-        if (path === "/logout") return new Response(null);
+        if (path === "/logout")
+          return new Response(null, {
+            status: 301,
+            headers: { Location: "/" },
+          });
         if (init.method === "POST")
           return Response.json({
             Actions: [{ Results: [{ StatusId: status }] }],

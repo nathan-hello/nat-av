@@ -1,5 +1,5 @@
 import { Natav } from "@nat-av/core";
-import type { FirmwareFormat } from "./client/console.js";
+import type { FirmwareFormat, ReservationWrite } from "./client/console.js";
 import type {
   ConsolePortMap,
   FirmwareSshOperations,
@@ -70,6 +70,18 @@ export class CrestronSshDriver<
         "connections",
         "Connection inventory is unavailable.",
       )(this.endpoint),
+    dhcpLeases: async () =>
+      this.operation(
+        "dhcpLeases",
+        "DHCP lease inventory is unavailable.",
+      )(this.endpoint),
+    reservedLeases: async () =>
+      this.operation(
+        "reservedLeases",
+        "DHCP reservations are unavailable.",
+      )(this.endpoint),
+    writeReservation: async (write: ReservationWrite) =>
+      this.operation("writeReservation", "Reservation changes unavailable.")(this.endpoint, write),
     /** Bounded SFTP read of one absolute path. */
     readFile: async (path: string, maximumBytes: number) =>
       this.operation("readFile", "Generic SFTP file reads are unavailable.")(

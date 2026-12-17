@@ -29,7 +29,10 @@ export const firmwareCommand = (format: FirmwareFormat) =>
   format === "zip" ? "imgupd" : "puf all";
 
 /** Staged firmware lives at /firmware/<name>; names are plain and typed. */
-export function firmwareFileName(name: unknown, format: FirmwareFormat): string {
+export function firmwareFileName(
+  name: unknown,
+  format: FirmwareFormat,
+): string {
   if (
     typeof name !== "string" ||
     !/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(?:puf|zip)$/.test(name) ||
@@ -84,8 +87,8 @@ export function parseFirmwareIdentity(text: string): FirmwareIdentity {
       /^(CP4N|TS-1070(?:-[A-Z0-9]+)*|DM-NVX-(?!DIR)[A-Z0-9]+)\b[^\[]*\[v(\d+(?:\.\d+){2,4})\s*\([^\]\r\n]+\),\s*#([A-Za-z0-9-]+)\](?:\s+@([A-Za-z0-9-]+))?$/i.exec(
         line,
       );
-    return match
-      ? [
+    return match ?
+        [
           {
             model: match[1].toUpperCase(),
             version: validateFirmwareVersion(match[2]),
@@ -124,6 +127,77 @@ export function usableAddress(value: string): boolean {
     Math.floor(ip / 0x1000000) !== 127 &&
     Math.floor(ip / 0x1000000) !== 0
   );
+}
+
+export type DhcpLease = { mac: string; ip: string; hostname: string };
+export type ReservedLease = { mac: string; ip: string; description: string };
+export type ReservationWrite =
+  | { action: "add"; lease: ReservedLease }
+  | { action: "remove"; mac: string };
+
+/** Only single-reservation commands. Never interpolate arbitrary console text. */
+export function reservationCommand(write: ReservationWrite): string {
+  const mac = write.action === "remove" ? write.mac : write.lease.mac;
+  if (typeof mac !== "string" || !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac))
+    throw new Error("Invalid reservation MAC address.");
+  if (write.action === "remove") return `ReservedLeases REM ${mac}`;
+  const { ip, description } = write.lease;
+  if (typeof ip !== "string" || !usableAddress(ip))
+    throw new Error("Invalid reservation IP address.");
+  if (typeof description !== "string" ||
+    !/^[A-Za-z0-9_.-][A-Za-z0-9 _.,()-]{0,37}$/.test(description))
+    throw new Error("Use a description of 1–38 characters: letters, numbers, spaces, dots, commas, parentheses, underscores or hyphens. Start with a letter, number, dot, underscore or hyphen.");
+  const label = /[ ,()]/.test(description) ? `"${description}"` : description;
+  return `ReservedLeases ADD ${mac} ${ip} ${label}`;
+}
+
+export function parseDhcpLeases(output: string): DhcpLease[] {
+  return leaseRows(output, false).map(([mac, ip, hostname]) => ({
+    mac,
+    ip,
+    hostname,
+  }));
+}
+
+export function parseReservedLeases(output: string): ReservedLease[] {
+  return leaseRows(output, true).map(([mac, ip, description]) => ({
+    mac,
+    ip,
+    description,
+  }));
+}
+
+/** Keep every reported row, including blank hostnames and synthetic MACs. */
+function leaseRows(output: string, reserved: boolean) {
+  const title =
+    reserved ?
+      "Control Subnet Reserved DHCP Leases"
+    : "Control Subnet DHCP Leases";
+  const column = reserved ? "Description" : "Hostname";
+  const lines = output
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (
+    lines.pop() !== "CP4N>" ||
+    lines[0]?.replace(/^TableStart:\s*/, "") !== `[${title}]` ||
+    lines[1]?.replace(/\s/g, "") !== `MAC|IP|${column}|` ||
+    !/^-+\+-+\+-+\+$/.test(lines[2] ?? "")
+  )
+    throw new Error(`Incomplete or unsupported ${title} table.`);
+  return lines.slice(3).map((line) => {
+    const columns = line.split("|").map((column) => column.trim());
+    const [mac, ip] = columns;
+    if (
+      columns.length < 4 ||
+      columns.at(-1) !== "" ||
+      !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac) ||
+      ipv4(ip) === null
+    )
+      throw new Error(`Malformed ${title} row. Refresh the lease table.`);
+    return [mac.toUpperCase(), ip, columns.slice(2, -1).join("|")];
+  });
 }
 
 /**
@@ -167,7 +241,7 @@ export function parseLogicConnections(output: string): LogicConnection[] {
       columns.length !== 6 ||
       !/^(?:[1-9]|10)$/.test(app) ||
       !/^[0-9A-F]{2}$/i.test(ipId) ||
-      !/^[\w -]+$/.test(type) ||
+      !/^[\w /-]+$/.test(type) ||
       !/^[\w -]+$/.test(adapter) ||
       !/^\d+:\d{2}:\d{2}(?:\.\d+)?$/.test(uptime)
     )
@@ -175,11 +249,10 @@ export function parseLogicConnections(output: string): LogicConnection[] {
     if (type !== "Gateway" || adapter !== "CS") continue;
     if (!usableAddress(address))
       throw new Error("WHO reported an invalid live device address.");
-    const key = `${app}:${ipId.toUpperCase()}`;
-    if (seen.has(key))
-      throw new Error(
-        "WHO reported ambiguous slot/IP-ID connections. No addresses resolved.",
-      );
+    // Multiple clients can share one IP ID. Preserve distinct addresses so
+    // consumers can detect ambiguity without losing unrelated connections.
+    const key = `${app}:${ipId.toUpperCase()}:${address}`;
+    if (seen.has(key)) continue;
     seen.add(key);
     connections.push({
       slot: Number(app),
