@@ -17,7 +17,13 @@ import {
   type ReservedLease,
   type ReservationWrite,
 } from "./client/console.js";
-import { readFile, type RemoteFile, type SftpProgress } from "./sftp.js";
+import {
+  publishFile,
+  stageProgram,
+  readFile,
+  type RemoteFile,
+  type SftpProgress,
+} from "./sftp.js";
 
 /**
  * A Crestron device console reachable over SSH: a 4-Series processor, or an
@@ -70,11 +76,26 @@ export interface RouterSshOperations {
 }
 
 export interface SshOperations {
+  stageProgram?(
+    target: SshEndpoint,
+    name: string,
+    data: Buffer,
+  ): Promise<{ backup?: string }>;
+  loadProgram?(target: SshEndpoint): Promise<void>;
   fingerprint(processor: SshEndpoint): Promise<string>;
   connections(processor: SshEndpoint): Promise<LogicConnection[]>;
   dhcpLeases?(processor: SshEndpoint): Promise<DhcpLease[]>;
   reservedLeases?(processor: SshEndpoint): Promise<ReservedLease[]>;
-  writeReservation?(processor: SshEndpoint, write: ReservationWrite): Promise<void>;
+  writeReservation?(
+    processor: SshEndpoint,
+    write: ReservationWrite,
+  ): Promise<void>;
+  publishFile?(
+    processor: SshEndpoint,
+    path: string,
+    text: string,
+    expected: string | null,
+  ): Promise<{ file: RemoteFile; backup?: string }>;
   readFile(
     processor: SshEndpoint,
     path: string,
@@ -565,35 +586,82 @@ export class CrestronSsh
     });
   }
 
+  publishFile(
+    processor: SshEndpoint,
+    path: string,
+    text: string,
+    expected: string | null,
+  ) {
+    return this.withSftp(processor, (sftp, progress) =>
+      publishFile(sftp, progress, path, text, expected),
+    );
+  }
+
+  stageProgram(target: SshEndpoint, name: string, data: Buffer) {
+    return this.withSftp(
+      target,
+      (sftp, progress) => stageProgram(sftp, progress, name, data),
+      20 * 60_000,
+    );
+  }
+
+  loadProgram(target: SshEndpoint) {
+    return this.consoleRequest(target, "progload -p:1", (output) => {
+      if (
+        !output.trim() ||
+        /\b(error|fail(?:ed|ure)?|invalid|denied|unable|cannot|unknown|not found|not loaded)\b/i.test(
+          output,
+        )
+      )
+        throw new Error(
+          "Program load failed or returned no confirmation. Check Program 01 before retrying.",
+        );
+    });
+  }
+
+  private withSftp<T>(
+    processor: SshEndpoint,
+    work: (sftp: SFTPWrapper, progress: SftpProgress) => Promise<T>,
+    timeout = this.timeout,
+  ): Promise<T> {
+    return this.connect(
+      processor,
+      async (client, progress) => {
+        progress.phase("SFTP subsystem");
+        const sftp = await new Promise<SFTPWrapper>((resolve, reject) =>
+          client.sftp((error, value) =>
+            error ?
+              reject(
+                new Error(
+                  "The device did not open an SFTP subsystem. No console fallback is attempted.",
+                ),
+              )
+            : resolve(value),
+          ),
+        );
+        sftp.on("error", progress.fail);
+        sftp.on("end", () =>
+          progress.fail(
+            new Error("SFTP channel ended before the transfer completed."),
+          ),
+        );
+        sftp.on("close", () =>
+          progress.fail(
+            new Error("SFTP channel closed before the transfer completed."),
+          ),
+        );
+        return work(sftp, progress);
+      },
+      timeout,
+    );
+  }
+
   readFile(
     processor: SshEndpoint,
     path: string,
     maximumBytes: number,
   ): Promise<RemoteFile> {
-    return this.connect(processor, async (client, progress) => {
-      progress.phase("SFTP subsystem");
-      const sftp = await new Promise<SFTPWrapper>((resolve, reject) =>
-        client.sftp((error, value) =>
-          error ?
-            reject(
-              new Error(
-                "The device did not open an SFTP subsystem. No console fallback is attempted.",
-              ),
-            )
-          : resolve(value),
-        ),
-      );
-      sftp.on("error", progress.fail);
-      sftp.on("end", () =>
-        progress.fail(
-          new Error("SFTP channel ended before the download completed."),
-        ),
-      );
-      sftp.on("close", () =>
-        progress.fail(
-          new Error("SFTP channel closed before the download completed."),
-        ),
-      );
+    return this.withSftp(processor, async (sftp, progress) => {
       try {
         return await readFile(sftp, progress, path, maximumBytes);
       } catch (error) {
@@ -601,8 +669,11 @@ export class CrestronSsh
           error !== null && typeof error === "object" && "code" in error ?
             Number(error.code)
           : undefined;
-        if (code === 2)
-          throw new Error(`${path} was not found on the processor.`);
+        if (code === 2) {
+          const missing = new Error(`${path} was not found on the processor.`);
+          missing.name = "SftpFileNotFoundError";
+          throw missing;
+        }
         if (code === 3)
           throw new Error(
             `SFTP permission denied for ${path}. Check account permissions.`,
@@ -687,14 +758,30 @@ export class CrestronSsh
   }
 
   reservedLeases(processor: SshEndpoint): Promise<ReservedLease[]> {
-    return this.consoleRequest(processor, "ReservedLeases", parseReservedLeases);
+    return this.consoleRequest(
+      processor,
+      "ReservedLeases",
+      parseReservedLeases,
+    );
   }
 
-  writeReservation(processor: SshEndpoint, write: ReservationWrite): Promise<void> {
-    return this.consoleRequest(processor, reservationCommand(write), (output) => {
-      if (!/\nCP4N>\s*$/.test(output) || /\b(error|failed|invalid|denied|unable)\b/i.test(output))
-        throw new Error("Reservation command failed or returned an incomplete response.");
-    });
+  writeReservation(
+    processor: SshEndpoint,
+    write: ReservationWrite,
+  ): Promise<void> {
+    return this.consoleRequest(
+      processor,
+      reservationCommand(write),
+      (output) => {
+        if (
+          !/\nCP4N>\s*$/.test(output) ||
+          /\b(error|failed|invalid|denied|unable)\b/i.test(output)
+        )
+          throw new Error(
+            "Reservation command failed or returned an incomplete response.",
+          );
+      },
+    );
   }
 
   private consoleRequest<T>(

@@ -58,6 +58,17 @@ export class CrestronSshDriver<
     this.state = { active: false };
   }
   api = {
+    stageProgram: async (name: string, data: Buffer) =>
+      this.operation("stageProgram", "Program uploads unavailable.")(
+        this.endpoint,
+        name,
+        data,
+      ),
+    loadProgram: async () =>
+      this.operation(
+        "loadProgram",
+        "Program loading unavailable.",
+      )(this.endpoint),
     /** Probe the host key without sending credentials. */
     fingerprint: async () =>
       this.operation(
@@ -81,13 +92,23 @@ export class CrestronSshDriver<
         "DHCP reservations are unavailable.",
       )(this.endpoint),
     writeReservation: async (write: ReservationWrite) =>
-      this.operation("writeReservation", "Reservation changes unavailable.")(this.endpoint, write),
+      this.operation("writeReservation", "Reservation changes unavailable.")(
+        this.endpoint,
+        write,
+      ),
     /** Bounded SFTP read of one absolute path. */
     readFile: async (path: string, maximumBytes: number) =>
       this.operation("readFile", "Generic SFTP file reads are unavailable.")(
         this.endpoint,
         path,
         maximumBytes,
+      ),
+    publishFile: async (path: string, text: string, expected: string | null) =>
+      this.operation("publishFile", "SFTP uploads are unavailable.")(
+        this.endpoint,
+        path,
+        text,
+        expected,
       ),
     /** Remove one port map with the console's REMPORTMAP. */
     removePortMap: async (map: ConsolePortMap) =>
