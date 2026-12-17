@@ -3,6 +3,8 @@ import { Natav } from "@nat-av/core";
 export type DeviceEndpoint = {
   host: string;
   httpsPort: number;
+  /** Internal device address when HTTPS is reached through port forwarding. */
+  forwardedHost?: string;
   username: string;
   password: string;
   allowSelfSigned: boolean;
@@ -10,6 +12,13 @@ export type DeviceEndpoint = {
 export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
 export type Transport = { fetch: Fetcher; close: () => void };
 export type TransportFactory = (endpoint: DeviceEndpoint) => Transport;
+
+/** Only raised by the initial GET, before submitting any credentials. */
+export class NvxSetupRequired extends Error {
+  constructor() {
+    super("NVX requested initial account setup. Create the administrator account before signing in.");
+  }
+}
 
 export async function limitedBytes(
   response: Response,
@@ -191,6 +200,29 @@ export abstract class CrestronHttpDriver<
     }
     return response;
   }
+  // Firmware may use its internal address in Location. Never navigate there:
+  // the original HTTPS endpoint is the only destination for the login POST.
+  private loginLocation(response: Response): string | undefined {
+    const location = response.headers.get("location");
+    if (!location) return;
+    const url = URL.parse(location, `${this.origin}/userlogin.html`);
+    if (
+      !url ||
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      (url.origin !== this.origin &&
+        !(this.endpoint.forwardedHost &&
+          !url.port &&
+          [this.endpoint.forwardedHost, this.endpoint.host].includes(
+            url.hostname,
+          )))
+    )
+      throw new Error(
+        `NVX login returned an unexpected HTTP ${response.status} redirect. Check the HTTPS mapping.`,
+      );
+    return url.pathname;
+  }
   async login(
     credentials?: () => Promise<Pick<DeviceEndpoint, "username" | "password">>,
   ): Promise<void> {
@@ -200,8 +232,20 @@ export abstract class CrestronHttpDriver<
       try {
         const initial = await this.request("/userlogin.html");
         await initial.body?.cancel();
-        if (![200, 302, 303].includes(initial.status))
+        if (![200, 301, 302, 303].includes(initial.status))
           throw new Error(`Login page returned HTTP ${initial.status}.`);
+        if (initial.status !== 200) {
+          const path = this.loginLocation(initial);
+          if (path?.toLowerCase() === "/createuser.html")
+            throw new NvxSetupRequired();
+          if (
+            (initial.status === 301 && !path) ||
+            (path && !["/", "/userlogin.html", "/index.html"].includes(path))
+          )
+            throw new Error(
+              `Unexpected HTTP ${initial.status} login redirect. Check the NVX web interface. No credentials sent.`,
+            );
+        }
         const { username, password } =
           credentials ? await credentials() : this.endpoint;
         const response = await this.request("/userlogin.html", {
@@ -213,10 +257,11 @@ export abstract class CrestronHttpDriver<
           }),
         });
         await response.body?.cancel();
-        const redirect = response.headers.get("location");
+        const redirect = this.loginLocation(response);
         if (
-          ![200, 302, 303].includes(response.status) ||
-          (redirect && redirect !== "/" && redirect !== `${this.origin}/`)
+          ![200, 301, 302, 303].includes(response.status) ||
+          (response.status === 301 && !redirect) ||
+          (redirect && redirect !== "/" && redirect !== "/index.html")
         )
           throw new Error(
             "The processor did not accept the login. Check credentials and firmware compatibility.",
